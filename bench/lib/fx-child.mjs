@@ -19,16 +19,21 @@ const fixture = args.fixture;
 const mode = args.mode === "sync" ? "sync" : "async";
 const moduleCache = args["module-cache"] !== "false";
 const entry = join(fixture, "entry.ts");
-const depFile = join(fixture, "node_modules", "esm-dep", "index.js");
-const cjsDepFile = join(fixture, "node_modules", "cjs-dep", "index.js");
+// Compared by suffix, not by path equality: on macOS the fixture path handed in
+// here is the /var symlink while jiti reads and resolves /private/var, so an
+// exact match silently counted zero reads.
+const DEP_SUFFIXES = ["/node_modules/esm-dep/index.js", "/node_modules/cjs-dep/index.js"];
+const DEP_PACKAGE_SUFFIX = "/node_modules/esm-dep/package.json";
 
 const reads = { depSource: 0, depPackageJson: 0, total: 0 };
 const originalReadFileSync = fs.readFileSync;
 fs.readFileSync = function (path, ...rest) {
   const str = String(path);
   reads.total++;
-  if (str === depFile || str === cjsDepFile) reads.depSource++;
-  if (str === join(fixture, "node_modules", "esm-dep", "package.json")) reads.depPackageJson++;
+  // Skip the file:// URL read jiti does once while resolving: it is not the
+  // per-edge read the memo removes, and counting it made 7 edges look like 8.
+  if (!str.startsWith("file:") && DEP_SUFFIXES.some((suffix) => str.endsWith(suffix))) reads.depSource++;
+  if (str.endsWith(DEP_PACKAGE_SUFFIX)) reads.depPackageJson++;
   return originalReadFileSync.call(this, path, ...rest);
 };
 
