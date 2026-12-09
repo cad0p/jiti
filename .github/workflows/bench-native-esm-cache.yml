@@ -1,0 +1,205 @@
+name: bench-native-esm-cache
+
+# Benchmarks for the native-ESM import memo (fix/native-esm-cache).
+#
+# Manual only, so a maintainer can rerun the numbers on GitHub's machines
+# instead of trusting a laptop: workflow_dispatch, builds both refs from
+# scratch, measures stock and patched jiti interleaved in fresh processes, and
+# merges every platform into one table in the run summary.
+on:
+  workflow_dispatch:
+    inputs:
+      cases:
+        description: "Cases or groups, comma separated (all, micro, memo-memory, pi-startup, control, or any case name)"
+        default: all
+        type: string
+      runs:
+        description: "Interleaved pairs per case"
+        default: "20"
+        type: string
+      stock_ref:
+        description: "jiti ref WITHOUT the fix (base)"
+        default: fd3bb28
+        type: string
+      patched_ref:
+        description: "jiti ref WITH the fix (never the upstream PR branch)"
+        default: fix/native-esm-cache
+        type: string
+      pi_version:
+        description: "pi version installed for the pi-startup and memo-memory-pi cases"
+        default: latest
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-native-esm-cache-${{ inputs.stock_ref }}-${{ inputs.patched_ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      cases: ${{ steps.plan.outputs.cases }}
+      runs: ${{ steps.plan.outputs.runs }}
+      legs: ${{ steps.plan.outputs.legs }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: plan
+        env:
+          CASES: ${{ inputs.cases }}
+          RUNS: ${{ inputs.runs }}
+        run: |
+          set -euo pipefail
+          cases="$(node bench/cases.mjs --resolve "$CASES")"
+          echo "cases=$cases" >> "$GITHUB_OUTPUT"
+          echo "runs=$RUNS" >> "$GITHUB_OUTPUT"
+          # One object per platform leg; the build and bench jobs both use it.
+          echo 'legs=[{"key":"ubuntu-latest-node22","name":"ubuntu-latest / node 22","os":"ubuntu-latest","node":"22"},{"key":"ubuntu-latest-node24","name":"ubuntu-latest / node 24","os":"ubuntu-latest","node":"24"},{"key":"macos-latest-node24","name":"macos-latest / node 24","os":"macos-latest","node":"24"}]' >> "$GITHUB_OUTPUT"
+          {
+            echo "### bench plan"
+            echo
+            echo "- stock_ref: \`${{ inputs.stock_ref }}\`"
+            echo "- patched_ref: \`${{ inputs.patched_ref }}\`"
+            echo "- runs: $RUNS pairs per case"
+            echo "- cases: \`$cases\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ${{ fromJSON(needs.plan.outputs.legs) }}
+    runs-on: ${{ matrix.leg.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.stock_ref }}
+          path: jiti-src/stock
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.patched_ref }}
+          path: jiti-src/patched
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.30.3
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.leg.node }}
+          cache: pnpm
+          cache-dependency-path: jiti-src/*/pnpm-lock.yaml
+      - name: Build stock and patched
+        run: |
+          set -euo pipefail
+          for side in stock patched; do
+            echo "::group::build $side"
+            (cd "jiti-src/$side" && pnpm install --frozen-lockfile && pnpm build)
+            mkdir -p "built/$side"
+            cp -R "jiti-src/$side/package.json" "jiti-src/$side/lib" "jiti-src/$side/dist" "built/$side/"
+            node -e "const p=require('./built/$side/package.json'); console.log('$side', p.version)"
+            echo "::endgroup::"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jiti-build-${{ matrix.leg.key }}
+          path: built
+          if-no-files-found: error
+          retention-days: 14
+
+  bench:
+    needs: [plan, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        case: ${{ fromJSON(needs.plan.outputs.cases) }}
+        leg: ${{ fromJSON(needs.plan.outputs.legs) }}
+    runs-on: ${{ matrix.leg.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.leg.node }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: jiti-build-${{ matrix.leg.key }}
+          path: built
+      - name: Prepare builds
+        run: |
+          set -euo pipefail
+          mkdir -p stock patched
+          cp -R built/stock/. stock/
+          cp -R built/patched/. patched/
+          node -e "for (const s of ['stock','patched']) console.log(s, require('./'+s+'/package.json').version)"
+      - name: bench ${{ matrix.case }}
+        env:
+          BENCH_LEG: ${{ matrix.leg.key }}
+          BENCH_PLATFORM: ${{ matrix.leg.name }}
+          BENCH_PI_VERSION: ${{ inputs.pi_version }}
+          CASE: ${{ matrix.case }}
+          RUNS: ${{ needs.plan.outputs.runs }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          node "bench/$CASE.mjs" --stock stock --patched patched --runs "$RUNS" --json "out/${BENCH_LEG}-$CASE.json"
+          # One shape for every case, including the ones written by hand:
+          # the platform label the summary table groups by.
+          jq --arg leg "$BENCH_LEG" --arg platform "$BENCH_PLATFORM" \
+            '.meta = (.meta // {}) | .meta.runner = {leg: $leg, platform: $platform}' \
+            "out/${BENCH_LEG}-$CASE.json" > "out/an.json" && mv "out/an.json" "out/${BENCH_LEG}-$CASE.json"
+      - name: Show result
+        if: always()
+        run: |
+          for f in out/*.json; do
+            [ -f "$f" ] || continue
+            echo "::group::$f"
+            cat "$f"
+            echo "::endgroup::"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ matrix.leg.key }}-${{ matrix.case }}
+          path: out
+          if-no-files-found: warn
+          retention-days: 14
+
+  summary:
+    needs: [plan, bench]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: bench-*
+          merge-multiple: true
+      - name: Merge the matrix into one table
+        run: |
+          set -euo pipefail
+          ls artifacts | sort
+          node bench/report.mjs --dir artifacts --title "bench-native-esm-cache" \
+            --out summary.md --json merged.json --require | tee merged-table.md
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "## bench-native-esm-cache"
+            echo
+            echo "stock \`${{ inputs.stock_ref }}\` vs patched \`${{ inputs.patched_ref }}\`, ${{ needs.plan.outputs.runs }} interleaved pairs per case, ${{ inputs.pi_version }} pi."
+            echo "Workflow: [${{ github.event.repository.full_name }}@${{ github.ref_name }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+            echo
+            cat merged-table.md 2>/dev/null || echo "_no results_"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-summary
+          path: |
+            summary.md
+            merged.json
+          if-no-files-found: warn
+          retention-days: 30
