@@ -19,7 +19,7 @@ on:
         type: string
       stock_ref:
         description: "jiti ref WITHOUT the fix (base)"
-        default: fd3bb28
+        default: fd3bb289b75ed207edfb686d671ed50144f7e90f
         type: string
       patched_ref:
         description: "jiti ref WITH the fix (never the upstream PR branch)"
@@ -74,14 +74,17 @@ jobs:
         leg: ${{ fromJSON(needs.plan.outputs.legs) }}
     runs-on: ${{ matrix.leg.os }}
     steps:
+      # fetch-depth: 0 so a commit SHA (not just a branch) can be checked out.
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.stock_ref }}
           path: jiti-src/stock
+          fetch-depth: 0
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.patched_ref }}
           path: jiti-src/patched
+          fetch-depth: 0
       - uses: pnpm/action-setup@v4
         with:
           version: 10.30.3
